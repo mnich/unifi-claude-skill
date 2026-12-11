@@ -164,13 +164,25 @@ class MonitorTests(unittest.TestCase):
         body = "\n".join(monitor.prometheus_section(fake, {"xput_down": 300}, problems))
         self.assertIn("internet: down 50.0 GB, up 5.0 GB; peak 300", body)
         self.assertIn("PC  21.0 GB (down 20.0 GB, up 1.0 GB)", body)
-        self.assertIn("Vacuum -80 dBm on AP", body)
-        self.assertIn("Vacuum 0.5 retries per sent packet", body)
+        self.assertIn("Vacuum  -80 dBm on AP", body)
+        self.assertIn("Vacuum  0.5 retries per sent packet", body)
         self.assertIn("SW port 6: 500 errors", body)
         self.assertIn("/ 91% <-- almost full", body)
         self.assertIn("data collection: all sources up", body)
         self.assertEqual(problems, ["internet link saturated for 90 min", "SW port 6: 500 errors",
                                     "srv disk / 91% full"])
+
+    def test_report_html(self):
+        body = ("Problems: SW offline\n\nAT A GLANCE\n  internet: OK\n  UniFi devices: 1 of 2"
+                " online  <-- check\n\nDEVICES\n  SW: OFFLINE  <-- check\n  most traffic:\n"
+                "    PC <x>  2.0 GB\n  charts: http://10.0.0.2:3000")
+        out = monitor.report_html("UniFi daily report: 1 problem(s)", body)
+        self.assertIn("<li>SW offline</li>", out)
+        self.assertIn(">1 of 2 online</div>", out)
+        self.assertIn("#fff5f5", out)                      # flagged tile
+        self.assertIn("PC &lt;x&gt;", out)                 # escaped
+        self.assertIn('<a href="http://10.0.0.2:3000"', out)
+        self.assertNotIn("<--", out)
 
 if __name__ == "__main__":
     unittest.main()

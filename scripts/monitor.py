@@ -50,6 +50,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import html
 import json
 import os
 import shlex
@@ -60,6 +61,7 @@ import subprocess
 import sys
 import time
 import math
+import re
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -320,7 +322,8 @@ def _pihole_read(ftl_path: str, grav_path: str, since: float, threat_marks: list
     return total or 0, blocked or 0, rows, bad
 
 
-def pihole_section(c: UDMClient, now_s: float, problems: list[str]) -> list[str]:
+def pihole_section(c: UDMClient, now_s: float, problems: list[str],
+                   glance: list[str] | None = None) -> list[str]:
     """Report lines from the Pi-hole query database (read-only).
 
     PIHOLE_FTL_DB          pihole-FTL.db (the user needs read access, e.g. group pihole);
@@ -385,6 +388,8 @@ def pihole_section(c: UDMClient, now_s: float, problems: list[str]) -> list[str]
                + (f" ({100 * blocked / total:.1f}%)" if total else "")
                + (f"  [{', '.join(per_source)}]" if len(sources) > 1 else "")
                + "  (without the Pi-hole hosts themselves)")
+    if glance is not None and total:
+        glance.append(f"Pi-hole: {100 * blocked / total:.0f}% of {total} queries blocked")
 
     label = ", ".join(m.strip() for m in threat_marks) or "threat lists"
     if threats:
@@ -393,6 +398,8 @@ def pihole_section(c: UDMClient, now_s: float, problems: list[str]) -> list[str]
             out.append(f"    {who(ip)} -> {dom}  {n}x, last "
                        f"{time.strftime('%H:%M', time.localtime(last))}")
         problems.append(f"{len(threats)} threat-list DNS hit(s)")
+        if glance is not None:
+            glance.append(f"DNS threats: {len(threats)} device/domain hit(s)  <-- check")
     else:
         out.append(f"  threat lists ({label}): no hits")
 
@@ -452,7 +459,8 @@ def _one(q: Query, query: str) -> float | None:
     return r[0][1] if r else None
 
 
-def prometheus_section(q: Query, www: dict, problems: list[str]) -> list[str]:
+def prometheus_section(q: Query, www: dict, problems: list[str],
+                       glance: list[str] | None = None) -> list[str]:
     w = PROM_WINDOW
     out: list[str] = []
 
@@ -466,6 +474,8 @@ def prometheus_section(q: Query, www: dict, problems: list[str]) -> list[str]:
         if pk_d is not None:
             line += f"; peak {pk_d * 8 / 1e6:.0f} / {(pk_u or 0) * 8 / 1e6:.0f} Mbps"
         out.append(line)
+        if glance is not None:
+            glance.append(f"traffic: {_gb(down)} down / {_gb(up or 0)} up")
     try:
         plan = float(www.get("xput_down") or 0)
     except (TypeError, ValueError):
@@ -504,7 +514,7 @@ def prometheus_section(q: Query, www: dict, problems: list[str]) -> list[str]:
             if v < PROM_WEAK_SIGNAL]
     if weak:
         out.append(f"  weak Wi-Fi signal (24 h avg below {PROM_WEAK_SIGNAL} dBm):")
-        out += [f"    {m.get('name')} {v:.0f} dBm on {m.get('ap_name')}"
+        out += [f"    {m.get('name')}  {v:.0f} dBm on {m.get('ap_name')}"
                 for m, v in sorted(weak, key=lambda x: x[1])]
     sent = {m.get("mac"): v for m, v in q(f"sum by (mac) (increase("
                                           f"unpoller_client_transmit_packets_total[{w}]))")}
@@ -515,10 +525,11 @@ def prometheus_section(q: Query, www: dict, problems: list[str]) -> list[str]:
             retry.append((m.get("name"), v / pk))
     if retry:
         out.append("  many Wi-Fi retransmissions (poor signal or interference):")
-        out += [f"    {n} {r:.1f} retries per sent packet"
+        out += [f"    {n}  {r:.1f} retries per sent packet"
                 for n, r in sorted(retry, key=lambda x: -x[1])]
 
     # 4. switch ports
+    hw_start = len(problems)
     ports: dict[tuple, list] = {}
     for kind, idx in (("errors", 0), ("dropped", 1)):
         for d in ("receive", "transmit"):
@@ -579,6 +590,9 @@ def prometheus_section(q: Query, www: dict, problems: list[str]) -> list[str]:
     down_now = [m.get("job") for m, v in q("up") if v == 0]
     gaps = [(m.get("job"), v) for m, v in q(f"sum by (job) (count_over_time((up == 0)[{w}:1m]))")
             if v > 0]
+    if glance is not None and (per or ports):
+        hw = problems[hw_start:]
+        glance.append("servers, ports: " + ("; ".join(hw) + "  <-- check" if hw else "OK"))
     if down_now:
         out.append("  data collection DOWN now: " + ", ".join(sorted(down_now)))
         problems.append("Prometheus not collecting: " + ", ".join(sorted(down_now)))
@@ -595,6 +609,7 @@ def build_report(c: UDMClient, now_ms: int) -> tuple[str, str, int]:
     """Return (subject, body, number of problems) for the daily status email."""
     problems: list[str] = []
     out: list[str] = []
+    glance: list[str] = []
     health = {h.get("subsystem"): h for h in c.get(c.legacy("stat/health"))}
 
     wan, www = health.get("wan", {}), health.get("www", {})
@@ -608,18 +623,31 @@ def build_report(c: UDMClient, now_ms: int) -> tuple[str, str, int]:
                    f"{www.get('xput_up', '?')} Mbps, ping {www.get('speedtest_ping', '?')} ms")
     if wan.get("status") != "ok" or www.get("status") != "ok":
         problems.append("internet")
+        glance.append("internet: DOWN  <-- check")
+    else:
+        glance.append(f"internet: OK, {www.get('latency', '?')} ms"
+                      + (f", speed test {float(www['xput_down']):.0f} / "
+                         f"{float(www.get('xput_up') or 0):.0f} Mbps"
+                         if www.get("xput_down") else ""))
 
     ignore = _csv("MONITOR_IGNORE_DEVICES")
     tmin = float(os.environ.get("MONITOR_TEMP_MIN", "5"))
     tmax = float(os.environ.get("MONITOR_TEMP_MAX", "75"))
     out.append("\nDEVICES")
+    n_dev = n_up = 0
+    dev_start = len(problems)
     for d in c.get(c.legacy("stat/device")):
         name = d.get("name") or d.get("model") or d.get("mac")
+        ignored = (d.get("mac") or "").lower() in ignore
+        n_dev += not ignored
         if d.get("state") != 1:
-            out.append(f"  {name}: OFFLINE")
-            if (d.get("mac") or "").lower() not in ignore:
+            if ignored:
+                out.append(f"  {name}: offline (ignored)")
+            else:
+                out.append(f"  {name}: OFFLINE  <-- check")
                 problems.append(f"{name} offline")
             continue
+        n_up += not ignored
         st = d.get("system-stats") or {}
         line = (f"  {name}: online {_dur(d.get('uptime'))}, CPU {st.get('cpu', '?')}%, "
                 f"RAM {st.get('mem', '?')}%, fw {d.get('version', '?')}")
@@ -632,6 +660,9 @@ def build_report(c: UDMClient, now_ms: int) -> tuple[str, str, int]:
             out.append(f"      {t.get('name')}: {v:.1f} °C{flag}")
             if flag:
                 problems.append(f"{name} temperature {v:.0f} °C")
+
+    glance.append(f"UniFi devices: {n_up} of {n_dev} online"
+                  + ("  <-- check" if problems[dev_start:] else ""))
 
     vpn = health.get("vpn", {})
     if vpn.get("site_to_site_enabled") or vpn.get("remote_user_enabled"):
@@ -651,6 +682,8 @@ def build_report(c: UDMClient, now_ms: int) -> tuple[str, str, int]:
         out.append(f"  {net}: {n}")
     since_s = now_ms / 1000 - 86400
     new = [u for u in c.get(c.legacy("stat/alluser")) if (u.get("first_seen") or 0) >= since_s]
+    glance.append(f"clients online: {sum(per_net.values())}"
+                  + (f", {len(new)} new" if new else ""))
     if new:
         out.append("  new in the last 24 h:")
         out += [f"    {u.get('name') or u.get('hostname') or '?'} {u.get('mac')} "
@@ -660,6 +693,7 @@ def build_report(c: UDMClient, now_ms: int) -> tuple[str, str, int]:
     counts: dict[str, int] = {}
     notable: list[tuple[int, str]] = []
     admin_ips = _csv("MONITOR_ADMIN_IPS")
+    known_logins = 0
     for page in range(30):
         resp = c.post(c.v2("system-log/all"), {"pageNumber": page, "pageSize": 100},
                       unwrap=False, mutating=False)
@@ -676,7 +710,10 @@ def build_report(c: UDMClient, now_ms: int) -> tuple[str, str, int]:
                                     f"{_param(e, 'SRC_IP')} -> {_param(e, 'DST_IP')}"))
             elif key == "ADMIN_ACCESS" and _param(e, "ADMIN") != os.environ.get("UNIFI_USERNAME"):
                 ip = str(_param(e, "IP") or "")
-                mark = "" if not admin_ips or ip.lower() in admin_ips else "  <-- unexpected IP"
+                if admin_ips and ip.lower() in admin_ips:
+                    known_logins += 1
+                    continue
+                mark = "  <-- unexpected IP" if admin_ips else ""
                 notable.append((ts, f"  {when} admin login {_param(e, 'ADMIN')} from {ip}{mark}"))
                 if mark:
                     problems.append(f"admin login from {ip}")
@@ -688,13 +725,18 @@ def build_report(c: UDMClient, now_ms: int) -> tuple[str, str, int]:
         out += [line for _, line in sorted(notable)]
     blocked = sum(v for k, v in counts.items() if k.startswith("TRAFFIC_BLOCKED"))
     threats = sum(v for k, v in counts.items() if k.startswith("THREAT_"))
+    if known_logins:
+        out.append(f"  admin logins from known IPs: {known_logins}")
     out.append(f"  events: {sum(counts.values())}, IPS threats blocked: {threats}, "
                f"firewall blocks logged: {blocked}")
+    odd = sum(1 for p_ in problems if p_.startswith("admin login from"))
+    glance.append(f"security: {threats} IPS block(s), {blocked} firewall block(s)"
+                  + (f", {odd} unexpected admin login(s)  <-- check" if odd else ""))
 
     if os.environ.get("PIHOLE_FTL_DB"):
         out.append("\nPI-HOLE (last 24 h)")
         try:
-            out += pihole_section(c, now_ms / 1000, problems)
+            out += pihole_section(c, now_ms / 1000, problems, glance)
         except (OSError, sqlite3.Error) as e:
             out.append(f"  unavailable: {e}")
             problems.append("Pi-hole statistics unavailable")
@@ -703,21 +745,116 @@ def build_report(c: UDMClient, now_ms: int) -> tuple[str, str, int]:
         out.append("\nTRAFFIC, WI-FI, PORTS, SERVERS (Prometheus, last 24 h)")
         base = os.environ["PROMETHEUS_URL"]
         try:
-            out += prometheus_section(lambda qq: prom_query(base, qq), www, problems)
+            out += prometheus_section(lambda qq: prom_query(base, qq), www, problems, glance)
         except (OSError, ValueError, KeyError) as e:
             out.append(f"  unavailable: {e}")
             problems.append("Prometheus statistics unavailable")
 
     day = time.strftime("%Y-%m-%d", time.localtime(now_ms / 1000))
+    seen: dict[str, int] = {}
+    for p_ in problems:
+        seen[p_] = seen.get(p_, 0) + 1
+    problems = [p_ + (f" ({n}x)" if n > 1 else "") for p_, n in seen.items()]
+    out[:0] = ["AT A GLANCE"] + [f"  {g}" for g in glance] + [""]
     head = ("Problems: " + "; ".join(problems)) if problems else "Everything OK."
     subject = f"UniFi daily report {day}: " + (f"{len(problems)} problem(s)" if problems else "OK")
     return subject, head + "\n\n" + "\n".join(out), len(problems)
 
 
+# ── HTML version of the report ──────────────────────────────────────────────
+
+_RED, _GREEN, _GREY = "#c62828", "#2e7d32", "#6e7781"
+_URL = re.compile(r"(https?://[^\s<]+)")
+
+
+def _cell(text: str) -> str:
+    return _URL.sub(r'<a href="\1" style="color:#0969da">\1</a>', html.escape(text))
+
+
+def _flagged(text: str) -> tuple[str, str]:
+    """Split 'text  <-- note' into (text, note)."""
+    body, _, note = text.partition("<--")
+    return body.rstrip(), note.strip()
+
+
+def report_html(subject: str, body: str) -> str:
+    """Render the plain-text report (see build_report) as a self-contained HTML email."""
+    head, _, rest = body.partition("\n\n")
+    blocks = [b.split("\n") for b in rest.split("\n\n") if b.strip()]
+    td = "padding:6px 10px;border-bottom:1px solid #eaeef2;vertical-align:top"
+    h: list[str] = [
+        '<div style="font-family:-apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif;'
+        'max-width:760px;margin:0 auto;color:#1f2328;font-size:14px;line-height:1.4">',
+        f'<h1 style="font-size:20px;margin:16px 0 12px">{html.escape(subject)}</h1>']
+    if head.startswith("Problems:"):
+        items = "".join(f"<li>{html.escape(x.strip())}</li>"
+                        for x in head[len("Problems:"):].split(";") if x.strip())
+        h.append(f'<div style="background:#ffebe9;border-left:5px solid {_RED};padding:10px 14px;'
+                 f'margin-bottom:16px"><b style="color:{_RED}">Needs attention</b>'
+                 f'<ul style="margin:6px 0 0;padding-left:20px">{items}</ul></div>')
+    else:
+        h.append(f'<div style="background:#dafbe1;border-left:5px solid {_GREEN};padding:10px 14px;'
+                 f'margin-bottom:16px"><b style="color:{_GREEN}">&#10004; {html.escape(head)}</b></div>')
+
+    for lines in blocks:
+        title, rows = lines[0].strip(), lines[1:]
+        if title == "AT A GLANCE":  # tiles, two per row
+            tiles = []
+            for r in rows:
+                text, note = _flagged(r.strip())
+                label, _, value = text.partition(": ")
+                bad = bool(note)
+                tiles.append(
+                    f'<td width="50%" style="padding:4px"><div style="border:1px solid '
+                    f'{_RED if bad else "#d0d7de"};background:{"#fff5f5" if bad else "#f6f8fa"};'
+                    f'border-radius:6px;padding:8px 10px"><div style="font-size:11px;color:{_GREY};'
+                    f'text-transform:uppercase;letter-spacing:.04em">{html.escape(label)}</div>'
+                    f'<div style="font-size:15px;font-weight:600;color:{_RED if bad else "#1f2328"}">'
+                    f'{html.escape(value)}</div></td>')
+            h.append('<table width="100%" cellspacing="0" cellpadding="0" style="margin-bottom:18px">')
+            for i in range(0, len(tiles), 2):
+                h.append("<tr>" + "".join(tiles[i:i + 2]) + ("<td></td>" if i + 1 == len(tiles) else "")
+                         + "</tr>")
+            h.append("</table>")
+            continue
+        h.append(f'<h2 style="font-size:13px;text-transform:uppercase;letter-spacing:.05em;'
+                 f'color:{_GREY};margin:20px 0 6px;border-bottom:2px solid #d0d7de;'
+                 f'padding-bottom:4px">{html.escape(title)}</h2>')
+        h.append('<table width="100%" cellspacing="0" cellpadding="0" style="border-collapse:collapse">')
+        for r in rows:
+            indent = len(r) - len(r.lstrip())
+            text, note = _flagged(r.strip())
+            style = f"color:{_RED};font-weight:600" if note else ""
+            badge = (f' <span style="background:{_RED};color:#fff;border-radius:3px;'
+                     f'padding:1px 6px;font-size:11px">{html.escape(note)}</span>') if note else ""
+            if indent <= 2 and text.endswith(":"):  # sub-heading of a list
+                h.append(f'<tr><td colspan="2" style="{td};font-weight:600;padding-top:10px">'
+                         f'{html.escape(text[:-1])}</td></tr>')
+            elif indent > 2:  # list item: "left  right" or "key: value"
+                parts = re.split(r"\s{2,}", text, maxsplit=1)
+                if len(parts) == 1:
+                    parts = text.split(": ", 1) if ": " in text else [text, ""]
+                h.append(f'<tr><td colspan="2" style="{td};padding-left:24px">'
+                         f'<table width="100%" cellspacing="0" cellpadding="0"><tr>'
+                         f'<td style="{style}">{_cell(parts[0])}</td>'
+                         f'<td style="text-align:right;white-space:nowrap;padding-left:12px;'
+                         f'{style}">{_cell(parts[1])}{badge}</td></tr></table></td></tr>')
+            elif ": " in text:
+                k, v = text.split(": ", 1)
+                h.append(f'<tr><td style="{td};width:34%;color:{_GREY};{style}">{_cell(k)}</td>'
+                         f'<td style="{td};{style}">{_cell(v)}{badge}</td></tr>')
+            else:
+                h.append(f'<tr><td colspan="2" style="{td};{style}">{_cell(text)}{badge}</td></tr>')
+        h.append("</table>")
+    h.append(f'<p style="color:{_GREY};font-size:12px;margin-top:24px">Generated by monitor.py '
+             f'(read-only).</p></div>')
+    return "\n".join(h)
+
+
 # ── delivery ────────────────────────────────────────────────────────────────
 
 def send(alerts: list[tuple[str, str, str]], dry_run: bool, push: bool = True,
-         email: bool = True, subject: str | None = None) -> None:
+         email: bool = True, subject: str | None = None, html_body: str | None = None) -> None:
     if not alerts:
         return
     if dry_run:
@@ -751,6 +888,8 @@ def send(alerts: list[tuple[str, str, str]], dry_run: bool, push: bool = True,
         msg["From"] = os.environ.get("MAIL_FROM") or os.environ.get("SMTP_USER", "")
         msg["To"] = os.environ["MAIL_TO"]
         msg.set_content("\n\n".join(f"[{p}] {t}\n{b}".rstrip() for p, t, b in alerts))
+        if html_body:
+            msg.add_alternative(html_body, subtype="html")
     if sendmail:  # local MTA (e.g. "msmtp -t"): credentials stay in its own config
         subprocess.run(shlex.split(sendmail), input=msg.as_bytes(), check=True, timeout=60)
     elif smtp:
@@ -788,7 +927,8 @@ def main(argv: list[str] | None = None) -> int:
                 print(subj + "\n\n" + body)
             else:
                 # full report by email, one-line summary as push
-                send([("default", subj, body)], False, push=False, subject=subj)
+                send([("default", subj, body)], False, push=False, subject=subj,
+                     html_body=report_html(subj, body))
                 send([("high" if n else "low", subj, body.split("\n\n", 1)[0])], False,
                      email=False)
         else:
