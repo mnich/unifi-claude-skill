@@ -285,31 +285,9 @@ def _sqlite_ro(path: str) -> sqlite3.Connection:
     return sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=10)
 
 
-def pihole_section(c: UDMClient, now_s: float, problems: list[str]) -> list[str]:
-    """Report lines from the Pi-hole query database (read-only).
-
-    PIHOLE_FTL_DB          pihole-FTL.db (the user needs read access, e.g. group pihole)
-    PIHOLE_GRAVITY_DB      gravity.db (default: next to PIHOLE_FTL_DB)
-    PIHOLE_THREAT_LISTS    comma-separated substrings of blocklist URLs whose hits count
-                           as security problems (default: hole.cert.pl)
-    """
-    ftl_path = os.environ["PIHOLE_FTL_DB"]
-    grav_path = os.environ.get("PIHOLE_GRAVITY_DB") or str(Path(ftl_path).with_name("gravity.db"))
-    threat_marks = [s for s in os.environ.get("PIHOLE_THREAT_LISTS", "hole.cert.pl").split(",")
-                    if s.strip()]
-    since = now_s - 86400
-
-    names: dict[str, str] = {}  # IP -> UniFi client name
-    for u in c.get(c.legacy("stat/alluser")):
-        if u.get("last_ip") and (u.get("name") or u.get("hostname")):
-            names.setdefault(u["last_ip"], u.get("name") or u["hostname"])
-    for s in c.get(c.legacy("stat/sta")):  # current leases win over history
-        if s.get("ip") and (s.get("name") or s.get("hostname")):
-            names[s["ip"]] = s.get("name") or s["hostname"]
-
-    def who(ip: str) -> str:
-        return f"{names[ip]} ({ip})" if ip in names else ip
-
+def _pihole_read(ftl_path: str, grav_path: str, since: float, threat_marks: list[str]
+                 ) -> tuple[int, int, list[tuple], set[str]]:
+    """One Pi-hole: (queries, blocked, blocked rows, domains found on threat lists)."""
     ph = ",".join("?" * len(PH_BLOCKED))
     local = ",".join("?" * len(PH_LOCAL))
     with closing(_sqlite_ro(ftl_path)) as db:
@@ -323,24 +301,84 @@ def pihole_section(c: UDMClient, now_s: float, problems: list[str]) -> list[str]
             f"WHERE timestamp >= ? AND status IN ({ph}) AND client NOT IN ({local}) "
             f"GROUP BY 1, 2, 3",
             (since, *PH_BLOCKED, *PH_LOCAL)).fetchall()
-
-    threats: list[tuple[str, str, int, float]] = []
+    bad: set[str] = set()
     gravity_domains = {r[2] for r in rows if r[1] in PH_GRAVITY}
     if threat_marks and gravity_domains:
         with closing(_sqlite_ro(grav_path)) as g:
             ids = [i for i, url in g.execute("SELECT id, address FROM adlist")
-                   if any(m.strip() in url for m in threat_marks)]
+                   if any(m in url for m in threat_marks)]
             if ids:
                 q = (f"SELECT 1 FROM gravity WHERE domain = ? AND adlist_id IN "
                      f"({','.join('?' * len(ids))}) LIMIT 1")
                 bad = {d for d in gravity_domains if g.execute(q, (d, *ids)).fetchone()}
-                threats = [(r[0], r[2], r[3], r[4]) for r in rows
-                           if r[1] in PH_GRAVITY and r[2] in bad]
+    return total or 0, blocked or 0, rows, bad
 
-    total, blocked = total or 0, blocked or 0
-    out = [f"  queries: {total}, blocked: {blocked}"
-           + (f" ({100 * blocked / total:.1f}%)" if total else "")
-           + "  (without the Pi-hole host itself)"]
+
+def pihole_section(c: UDMClient, now_s: float, problems: list[str]) -> list[str]:
+    """Report lines from the Pi-hole query database (read-only).
+
+    PIHOLE_FTL_DB          pihole-FTL.db (the user needs read access, e.g. group pihole);
+                           several Pi-holes: comma-separated, optionally name=path
+    PIHOLE_GRAVITY_DB      gravity.db (default: next to each pihole-FTL.db)
+    PIHOLE_THREAT_LISTS    comma-separated substrings of blocklist URLs whose hits count
+                           as security problems (default: hole.cert.pl)
+    """
+    threat_marks = [m.strip() for m in
+                    os.environ.get("PIHOLE_THREAT_LISTS", "hole.cert.pl").split(",") if m.strip()]
+    since = now_s - 86400
+    sources = []  # (label, ftl path, gravity path)
+    entries = [e.strip() for e in os.environ["PIHOLE_FTL_DB"].split(",") if e.strip()]
+    for e in entries:
+        label, _, path = e.rpartition("=")
+        grav = (os.environ.get("PIHOLE_GRAVITY_DB") if len(entries) == 1 else None) \
+            or str(Path(path).with_name("gravity.db"))
+        sources.append((label or path, path, grav))
+
+    names: dict[str, str] = {}  # IP -> UniFi client name
+    for u in c.get(c.legacy("stat/alluser")):
+        if u.get("last_ip") and (u.get("name") or u.get("hostname")):
+            names.setdefault(u["last_ip"], u.get("name") or u["hostname"])
+    for s in c.get(c.legacy("stat/sta")):  # current leases win over history
+        if s.get("ip") and (s.get("name") or s.get("hostname")):
+            names[s["ip"]] = s.get("name") or s["hostname"]
+
+    def who(ip: str) -> str:
+        return f"{names[ip]} ({ip})" if ip in names else ip
+
+    out: list[str] = []
+    total = blocked = 0
+    per_source: list[str] = []
+    merged: dict[tuple[str, int, str], list] = {}  # (client, status, domain) -> [count, last]
+    bad: set[str] = set()
+    for label, ftl_path, grav_path in sources:
+        try:
+            t, b, rows, threat_domains = _pihole_read(ftl_path, grav_path, since, threat_marks)
+        except (OSError, sqlite3.Error) as e:
+            out.append(f"  {label}: unavailable ({e})")
+            problems.append(f"Pi-hole statistics unavailable ({label})")
+            continue
+        total, blocked = total + t, blocked + b
+        per_source.append(f"{label} {t}")
+        bad |= threat_domains
+        for ip, st, dom, n, last in rows:
+            m = merged.setdefault((ip, st, dom), [0, 0.0])
+            m[0] += n
+            m[1] = max(m[1], last)
+    if not per_source:
+        return out
+    rows = [(ip, st, dom, n, last) for (ip, st, dom), (n, last) in merged.items()]
+    threats = {}
+    for ip, st, dom, n, last in rows:
+        if st in PH_GRAVITY and dom in bad:
+            t_ = threats.setdefault((ip, dom), [0, 0.0])
+            t_[0] += n
+            t_[1] = max(t_[1], last)
+    threats = [(ip, dom, n, last) for (ip, dom), (n, last) in threats.items()]
+
+    out.insert(0, f"  queries: {total}, blocked: {blocked}"
+               + (f" ({100 * blocked / total:.1f}%)" if total else "")
+               + (f"  [{', '.join(per_source)}]" if len(sources) > 1 else "")
+               + "  (without the Pi-hole hosts themselves)")
 
     label = ", ".join(m.strip() for m in threat_marks) or "threat lists"
     if threats:

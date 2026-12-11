@@ -79,43 +79,63 @@ class MonitorTests(unittest.TestCase):
         self.assertIn("LAN: 2", body)
         self.assertIn("IPS threats blocked: 1", body)
 
-    def test_report_pihole_section(self):
+    @staticmethod
+    def make_pihole(d: str, now: float) -> str:
         import sqlite3
+        os.makedirs(d, exist_ok=True)
+        ftl = sqlite3.connect(f"{d}/pihole-FTL.db")
+        ftl.execute("CREATE TABLE queries (timestamp REAL, status INT, domain TEXT, "
+                    "client TEXT, additional_info TEXT)")
+        ftl.executemany("INSERT INTO queries VALUES (?,?,?,?,?)", [
+            (now - 60, 2, "ok.example", "10.0.0.5", None),         # forwarded
+            (now - 60, 1, "ads.example", "10.0.0.5", None),        # ad list
+            (now - 50, 1, "phish.example", "10.0.0.7", None),      # threat list
+            (now - 40, 1, "phish.example", "10.0.0.7", None),
+            (now - 30, 7, "adult.example", "10.0.0.5", None),      # upstream filter
+            (now - 20, 1, "ads.example", "127.0.0.1", None),       # the host itself
+            (now - 90_000, 1, "phish.example", "10.0.0.5", None),  # older than 24 h
+        ])
+        ftl.commit(); ftl.close()
+        g = sqlite3.connect(f"{d}/gravity.db")
+        g.execute("CREATE TABLE adlist (id INT, address TEXT)")
+        g.execute("CREATE TABLE gravity (domain TEXT, adlist_id INT)")
+        g.executemany("INSERT INTO adlist VALUES (?,?)",
+                      [(1, "https://ads.example/hosts"), (2, "https://hole.cert.pl/x")])
+        g.executemany("INSERT INTO gravity VALUES (?,?)",
+                      [("ads.example", 1), ("phish.example", 2)])
+        g.commit(); g.close()
+        return f"{d}/pihole-FTL.db"
+
+    def pihole_report(self, env_value: str, now: float) -> tuple[str, list[str]]:
+        fc = controller()
+        fc.on("GET", "stat/sta", [{"ip": "10.0.0.7", "name": "Laptop"}])
+        problems: list[str] = []
+        with mock.patch.dict(os.environ, {"PIHOLE_FTL_DB": env_value}):
+            lines = monitor.pihole_section(make_client(fc), now, problems)
+        return "\n".join(lines), problems
+
+    def test_report_pihole_section(self):
         import tempfile
         now = 200_000.0
         with tempfile.TemporaryDirectory() as tmp:
-            ftl = sqlite3.connect(f"{tmp}/pihole-FTL.db")
-            ftl.execute("CREATE TABLE queries (timestamp REAL, status INT, domain TEXT, "
-                        "client TEXT, additional_info TEXT)")
-            ftl.executemany("INSERT INTO queries VALUES (?,?,?,?,?)", [
-                (now - 60, 2, "ok.example", "10.0.0.5", None),         # forwarded
-                (now - 60, 1, "ads.example", "10.0.0.5", None),        # ad list
-                (now - 50, 1, "phish.example", "10.0.0.7", None),      # threat list
-                (now - 40, 1, "phish.example", "10.0.0.7", None),
-                (now - 30, 7, "adult.example", "10.0.0.5", None),      # upstream filter
-                (now - 20, 1, "ads.example", "127.0.0.1", None),       # the host itself
-                (now - 90_000, 1, "phish.example", "10.0.0.5", None),  # older than 24 h
-            ])
-            ftl.commit(); ftl.close()
-            g = sqlite3.connect(f"{tmp}/gravity.db")
-            g.execute("CREATE TABLE adlist (id INT, address TEXT)")
-            g.execute("CREATE TABLE gravity (domain TEXT, adlist_id INT)")
-            g.executemany("INSERT INTO adlist VALUES (?,?)",
-                          [(1, "https://ads.example/hosts"), (2, "https://hole.cert.pl/x")])
-            g.executemany("INSERT INTO gravity VALUES (?,?)",
-                          [("ads.example", 1), ("phish.example", 2)])
-            g.commit(); g.close()
-            fc = controller()
-            fc.on("GET", "stat/sta", [{"ip": "10.0.0.7", "name": "Laptop"}])
-            problems: list[str] = []
-            with mock.patch.dict(os.environ, {"PIHOLE_FTL_DB": f"{tmp}/pihole-FTL.db"}):
-                lines = monitor.pihole_section(make_client(fc), now, problems)
-        body = "\n".join(lines)
+            body, problems = self.pihole_report(self.make_pihole(f"{tmp}/a", now), now)
         self.assertIn("queries: 5, blocked: 4", body)
         self.assertIn("Laptop (10.0.0.7) -> phish.example  2x", body)
         self.assertIn("blocked by the upstream DNS filter: 1", body)
         self.assertEqual(problems, ["1 threat-list DNS hit(s)"])
 
+    def test_report_two_piholes_and_missing_one(self):
+        import tempfile
+        now = 200_000.0
+        with tempfile.TemporaryDirectory() as tmp:
+            a, b = self.make_pihole(f"{tmp}/a", now), self.make_pihole(f"{tmp}/b", now)
+            body, problems = self.pihole_report(f"one={a},two={b},gone={tmp}/x/pihole-FTL.db", now)
+        self.assertIn("queries: 10, blocked: 8", body)
+        self.assertIn("[one 5, two 5]", body)
+        self.assertIn("Laptop (10.0.0.7) -> phish.example  4x", body)
+        self.assertIn("gone: unavailable", body)
+        self.assertEqual(problems, ["Pi-hole statistics unavailable (gone)",
+                                    "1 threat-list DNS hit(s)"])
 
 if __name__ == "__main__":
     unittest.main()
