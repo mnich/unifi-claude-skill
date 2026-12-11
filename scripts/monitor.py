@@ -38,6 +38,9 @@ Configuration (environment or the skill's .env):
                                      (UnPoller + node exporter) to --report, e.g.
                                      http://127.0.0.1:9090
   GRAFANA_URL                        optional link printed under that section
+  BACKUP_STATUS_FILE                 optional JSON written by the backup job
+                                     ({"time", "ok", "error", "sizes"}); stale (> 26 h) or
+                                     failed backups are reported as problems
 
 Usage:
   monitor.py            run all checks once
@@ -605,6 +608,24 @@ def prometheus_section(q: Query, www: dict, problems: list[str],
     return out
 
 
+def backup_line(path: str, now_s: float, problems: list[str]) -> str:
+    """One at-a-glance line about the last offsite backup run."""
+    try:
+        st = json.loads(Path(path).expanduser().read_text())
+        age_h = (now_s - float(st["time"])) / 3600
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        problems.append("backup status unknown")
+        return f"backup: status unknown ({e})  <-- check"
+    sizes = ", ".join(f"{k} {v / 1024:.0f} KB" for k, v in sorted((st.get("sizes") or {}).items()))
+    if not st.get("ok"):
+        problems.append(f"backup failed: {st.get('error') or '?'}")
+        return f"backup: FAILED {age_h:.0f} h ago: {st.get('error') or '?'}  <-- check"
+    if age_h > 26:
+        problems.append(f"last backup {age_h:.0f} h ago")
+        return f"backup: last OK {age_h:.0f} h ago  <-- check"
+    return f"backup: OK {age_h:.0f} h ago" + (f" ({sizes})" if sizes else "")
+
+
 def build_report(c: UDMClient, now_ms: int) -> tuple[str, str, int]:
     """Return (subject, body, number of problems) for the daily status email."""
     problems: list[str] = []
@@ -749,6 +770,9 @@ def build_report(c: UDMClient, now_ms: int) -> tuple[str, str, int]:
         except (OSError, ValueError, KeyError) as e:
             out.append(f"  unavailable: {e}")
             problems.append("Prometheus statistics unavailable")
+
+    if os.environ.get("BACKUP_STATUS_FILE"):
+        glance.append(backup_line(os.environ["BACKUP_STATUS_FILE"], now_ms / 1000, problems))
 
     day = time.strftime("%Y-%m-%d", time.localtime(now_ms / 1000))
     seen: dict[str, int] = {}

@@ -184,5 +184,19 @@ class MonitorTests(unittest.TestCase):
         self.assertIn('<a href="http://10.0.0.2:3000"', out)
         self.assertNotIn("<--", out)
 
+    def test_backup_line(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            f = f"{tmp}/st.json"
+            problems: list[str] = []
+            open(f, "w").write('{"time": 1000, "ok": true, "error": "", "sizes": {"a": 2048}}')
+            self.assertEqual(monitor.backup_line(f, 1000 + 3600, problems), "backup: OK 1 h ago (a 2 KB)")
+            self.assertIn("<-- check", monitor.backup_line(f, 1000 + 30 * 3600, problems))
+            open(f, "w").write('{"time": 1000, "ok": false, "error": "rsync"}')
+            self.assertIn("FAILED", monitor.backup_line(f, 2000, problems))
+            self.assertIn("status unknown", monitor.backup_line(f"{tmp}/none", 0, problems))
+        self.assertEqual(problems, ["last backup 30 h ago", "backup failed: rsync",
+                                    "backup status unknown"])
+
 if __name__ == "__main__":
     unittest.main()
