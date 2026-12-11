@@ -137,5 +137,40 @@ class MonitorTests(unittest.TestCase):
         self.assertEqual(problems, ["Pi-hole statistics unavailable (gone)",
                                     "1 threat-list DNS hit(s)"])
 
+    def test_report_prometheus_section(self):
+        answers = {
+            "wan_receive_bytes_total": [({}, 50e9)],
+            "wan_transmit_bytes_total": [({}, 5e9)],
+            "wan_receive_rate_bytes[": [({}, 37.5e6)],
+            "count_over_time((sum(unpoller_device_wan": [({}, 90)],
+            "client_transmit_bytes": [({"mac": "m1", "name": "PC"}, 20e9)],
+            "client_receive_bytes": [({"mac": "m1", "name": "PC"}, 1e9)],
+            "radio_signal_db": [({"mac": "m2", "name": "Vacuum", "ap_name": "AP"}, -80)],
+            "client_transmit_packets": [({"mac": "m2"}, 5000)],
+            "client_transmit_retries": [({"mac": "m2", "name": "Vacuum"}, 2500)],
+            "port_receive_errors": [({"name": "SW", "port_num": "6", "port_name": "Port 6"}, 500)],
+            "node_uname_info": [({"instance": "n", "nodename": "srv"}, 1)],
+            "node_boot_time": [({"instance": "n"}, 7200)],
+            "node_filesystem": [({"instance": "n", "mountpoint": "/"}, 91)],
+            "node_hwmon": [({"instance": "n", "chip_name": "k10temp"}, 55)],
+            "count_over_time((up == 0)": [],
+            "up": [({"job": "unpoller"}, 1)],
+        }
+
+        def fake(query):
+            return next((v for k, v in answers.items() if k in query), [])
+
+        problems: list[str] = []
+        body = "\n".join(monitor.prometheus_section(fake, {"xput_down": 300}, problems))
+        self.assertIn("internet: down 50.0 GB, up 5.0 GB; peak 300", body)
+        self.assertIn("PC  21.0 GB (down 20.0 GB, up 1.0 GB)", body)
+        self.assertIn("Vacuum -80 dBm on AP", body)
+        self.assertIn("Vacuum 0.5 retries per sent packet", body)
+        self.assertIn("SW port 6: 500 errors", body)
+        self.assertIn("/ 91% <-- almost full", body)
+        self.assertIn("data collection: all sources up", body)
+        self.assertEqual(problems, ["internet link saturated for 90 min", "SW port 6: 500 errors",
+                                    "srv disk / 91% full"])
+
 if __name__ == "__main__":
     unittest.main()

@@ -34,6 +34,10 @@ Configuration (environment or the skill's .env):
   PIHOLE_GRAVITY_DB                  gravity.db (default: next to PIHOLE_FTL_DB)
   PIHOLE_THREAT_LISTS                blocklist URL substrings whose hits are reported as
                                      problems (default: hole.cert.pl)
+  PROMETHEUS_URL                     optional: add a section built from Prometheus data
+                                     (UnPoller + node exporter) to --report, e.g.
+                                     http://127.0.0.1:9090
+  GRAFANA_URL                        optional link printed under that section
 
 Usage:
   monitor.py            run all checks once
@@ -55,7 +59,9 @@ import ssl
 import subprocess
 import sys
 import time
+import math
 import urllib.error
+import urllib.parse
 import urllib.request
 from contextlib import closing
 from email.message import EmailMessage
@@ -408,6 +414,183 @@ def pihole_section(c: UDMClient, now_s: float, problems: list[str]) -> list[str]
     return out
 
 
+# ── Prometheus (UnPoller + node exporter) ───────────────────────────────────
+
+PROM_WINDOW = "24h"
+PROM_SATURATION = 0.8          # WAN download above this share of the last speed test
+PROM_SATURATION_MIN = 60       # ... for more minutes than this is a problem
+PROM_WEAK_SIGNAL = -75         # dBm, 24 h average
+PROM_RETRY_RATIO = 0.2         # Wi-Fi retries / sent packets
+PROM_PORT_ERRORS = 100         # switch port errors in 24 h that count as a problem
+PROM_DISK_MAX = 85             # % used
+PROM_TEMP_MAX = 80             # °C, highest sensor reading in 24 h
+
+Query = Any  # callable(str) -> list[tuple[dict, float]]
+
+
+def prom_query(base: str, query: str, timeout: float = 15.0) -> list[tuple[dict, float]]:
+    """Run an instant PromQL query; return (labels, value) pairs, NaN dropped."""
+    url = base.rstrip("/") + "/api/v1/query?" + urllib.parse.urlencode({"query": query})
+    with urllib.request.urlopen(url, timeout=timeout) as r:
+        data = json.load(r)
+    if data.get("status") != "success":
+        raise OSError(f"Prometheus: {data.get('error', 'query failed')}")
+    out = []
+    for item in data["data"]["result"]:
+        v = float(item["value"][1])
+        if not math.isnan(v):
+            out.append((item["metric"], v))
+    return out
+
+
+def _gb(n: float) -> str:
+    return f"{n / 1e9:.1f} GB" if n >= 1e8 else f"{n / 1e6:.0f} MB"
+
+
+def _one(q: Query, query: str) -> float | None:
+    r = q(query)
+    return r[0][1] if r else None
+
+
+def prometheus_section(q: Query, www: dict, problems: list[str]) -> list[str]:
+    w = PROM_WINDOW
+    out: list[str] = []
+
+    # 1. internet
+    down = _one(q, f"sum(increase(unpoller_device_wan_receive_bytes_total[{w}]))")
+    up = _one(q, f"sum(increase(unpoller_device_wan_transmit_bytes_total[{w}]))")
+    pk_d = _one(q, f"max(max_over_time(unpoller_device_wan_receive_rate_bytes[{w}]))")
+    pk_u = _one(q, f"max(max_over_time(unpoller_device_wan_transmit_rate_bytes[{w}]))")
+    if down is not None:
+        line = f"  internet: down {_gb(down)}, up {_gb(up or 0)}"
+        if pk_d is not None:
+            line += f"; peak {pk_d * 8 / 1e6:.0f} / {(pk_u or 0) * 8 / 1e6:.0f} Mbps"
+        out.append(line)
+    try:
+        plan = float(www.get("xput_down") or 0)
+    except (TypeError, ValueError):
+        plan = 0.0
+    if plan > 0:
+        thr = plan * 1e6 * PROM_SATURATION / 8
+        busy = _one(q, f"sum(count_over_time((sum(unpoller_device_wan_receive_rate_bytes)"
+                       f" > {thr:.0f})[{w}:1m]))") or 0
+        if busy:
+            out.append(f"  download above {PROM_SATURATION:.0%} of the speed test "
+                       f"({plan:.0f} Mbps) for {busy:.0f} min")
+        if busy > PROM_SATURATION_MIN:
+            problems.append(f"internet link saturated for {busy:.0f} min")
+
+    # 2. top clients (UniFi counts from the AP/switch side: transmit = client download)
+    traffic: dict[str, list] = {}
+    for key, idx in (("transmit", 1), ("receive", 2)):
+        for m, v in q(f"sum by (mac, name) (increase(unpoller_client_{key}_bytes_total[{w}]))"):
+            t = traffic.setdefault(m.get("mac", "?"), [m.get("name") or m.get("mac"), 0.0, 0.0])
+            t[idx] += v
+    top = sorted(traffic.values(), key=lambda t: -(t[1] + t[2]))[:5]
+    if top:
+        out.append("  most traffic:")
+        out += [f"    {n}  {_gb(d + u)} (down {_gb(d)}, up {_gb(u)})" for n, d, u in top]
+
+    # 3. Wi-Fi
+    util: dict[tuple, list] = {}
+    for fn, idx in (("avg", 0), ("max", 1)):
+        for m, v in q(f"{fn}_over_time(unpoller_device_radio_channel_utilization_total_ratio[{w}])"):
+            util.setdefault((m.get("name"), m.get("band") or m.get("radio")), [0.0, 0.0])[idx] = v
+    if util:
+        out.append("  Wi-Fi channel use (avg / max): " + ", ".join(
+            f"{ap} {band} GHz {a:.0%} / {mx:.0%}" for (ap, band), (a, mx) in sorted(util.items())))
+    weak = [(m, v) for m, v in q(f"avg by (mac, name, ap_name) "
+                                 f"(avg_over_time(unpoller_client_radio_signal_db[{w}]))")
+            if v < PROM_WEAK_SIGNAL]
+    if weak:
+        out.append(f"  weak Wi-Fi signal (24 h avg below {PROM_WEAK_SIGNAL} dBm):")
+        out += [f"    {m.get('name')} {v:.0f} dBm on {m.get('ap_name')}"
+                for m, v in sorted(weak, key=lambda x: x[1])]
+    sent = {m.get("mac"): v for m, v in q(f"sum by (mac) (increase("
+                                          f"unpoller_client_transmit_packets_total[{w}]))")}
+    retry = []
+    for m, v in q(f"sum by (mac, name) (increase(unpoller_client_transmit_retries_total[{w}]))"):
+        pk = sent.get(m.get("mac")) or 0
+        if pk >= 1000 and v / pk > PROM_RETRY_RATIO:
+            retry.append((m.get("name"), v / pk))
+    if retry:
+        out.append("  many Wi-Fi retransmissions (poor signal or interference):")
+        out += [f"    {n} {r:.1f} retries per sent packet"
+                for n, r in sorted(retry, key=lambda x: -x[1])]
+
+    # 4. switch ports
+    ports: dict[tuple, list] = {}
+    for kind, idx in (("errors", 0), ("dropped", 1)):
+        for d in ("receive", "transmit"):
+            for m, v in q(f"increase(unpoller_device_port_{d}_{kind}_total[{w}])"):
+                key = (m.get("name"), int(m.get("port_num") or 0), m.get("port_name"))
+                ports.setdefault(key, [0.0, 0.0])[idx] += v
+    bad = [(k, e, dr) for k, (e, dr) in sorted(ports.items()) if e >= 1 or dr >= 1000]
+    if bad:
+        out.append("  switch ports with errors (bad cable/plug) or many drops:")
+        for (dev, num, pname), e, dr in bad:
+            label = f"{dev} port {num}" + (f" ({pname})" if pname and pname != f"Port {num}"
+                                           else "")
+            flag = "  <-- check the cable" if e > PROM_PORT_ERRORS else ""
+            out.append(f"    {label}: {e:.0f} errors, {dr:.0f} dropped{flag}")
+            if flag:
+                problems.append(f"{label}: {e:.0f} errors")
+    elif ports:
+        out.append("  switch ports: no errors")
+
+    # 5. servers (node exporter)
+    names = {m.get("instance"): m.get("nodename") for m, _ in q("node_uname_info")}
+    per: dict[str, dict] = {}
+
+    def put(query: str, field: str) -> None:
+        for m, v in q(query):
+            per.setdefault(m.get("instance"), {})[field] = v
+
+    put("time() - node_boot_time_seconds", "uptime")
+    busy5m = '(1 - avg by (instance) (rate(node_cpu_seconds_total{mode="idle"}[5m])))'
+    put(f"100 * avg_over_time({busy5m}[{w}:5m])", "cpu")
+    put(f"100 * max_over_time({busy5m}[{w}:5m])", "cpu_max")
+    mem = "(1 - node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes)"
+    put(f"100 * {mem}", "mem")
+    put(f"100 * max_over_time({mem}[{w}:5m])", "mem_max")
+    fs = '{fstype=~"ext4|xfs|btrfs|zfs"}'
+    disks = q(f"100 * (1 - node_filesystem_avail_bytes{fs} / node_filesystem_size_bytes{fs})")
+    temps = q(f"max by (instance, chip_name) (max_over_time(node_hwmon_temp_celsius[{w}])"
+              f" * on (instance, chip) group_left (chip_name) node_hwmon_chip_names)")
+    for inst, s in sorted(per.items(), key=lambda x: str(x[0])):
+        host = names.get(inst) or inst
+        out.append(f"  server {host}: up {_dur(s.get('uptime'))}, CPU avg "
+                   f"{s.get('cpu', 0):.0f}% / max {s.get('cpu_max', 0):.0f}%, RAM "
+                   f"{s.get('mem', 0):.0f}% (max {s.get('mem_max', 0):.0f}%)")
+        dl = [(m.get("mountpoint"), v) for m, v in disks if m.get("instance") == inst]
+        if dl:
+            out.append("    disk used: " + ", ".join(
+                f"{mp} {v:.0f}%" + (" <-- almost full" if v > PROM_DISK_MAX else "")
+                for mp, v in sorted(dl)))
+            problems += [f"{host} disk {mp} {v:.0f}% full" for mp, v in dl if v > PROM_DISK_MAX]
+        tl = [(m.get("chip_name"), v) for m, v in temps if m.get("instance") == inst]
+        if tl:
+            out.append("    highest temperature: " + ", ".join(
+                f"{c} {v:.0f} °C" + (" <-- hot" if v > PROM_TEMP_MAX else "")
+                for c, v in sorted(tl)))
+            problems += [f"{host} {c} {v:.0f} °C" for c, v in tl if v > PROM_TEMP_MAX]
+
+    # 6. is Prometheus still collecting?
+    down_now = [m.get("job") for m, v in q("up") if v == 0]
+    gaps = [(m.get("job"), v) for m, v in q(f"sum by (job) (count_over_time((up == 0)[{w}:1m]))")
+            if v > 0]
+    if down_now:
+        out.append("  data collection DOWN now: " + ", ".join(sorted(down_now)))
+        problems.append("Prometheus not collecting: " + ", ".join(sorted(down_now)))
+    elif gaps:
+        out.append("  data collection gaps: " + ", ".join(f"{j} {v:.0f} min" for j, v in gaps))
+    else:
+        out.append("  data collection: all sources up")
+    if os.environ.get("GRAFANA_URL"):
+        out.append(f"  charts: {os.environ['GRAFANA_URL']}")
+    return out
+
+
 def build_report(c: UDMClient, now_ms: int) -> tuple[str, str, int]:
     """Return (subject, body, number of problems) for the daily status email."""
     problems: list[str] = []
@@ -515,6 +698,15 @@ def build_report(c: UDMClient, now_ms: int) -> tuple[str, str, int]:
         except (OSError, sqlite3.Error) as e:
             out.append(f"  unavailable: {e}")
             problems.append("Pi-hole statistics unavailable")
+
+    if os.environ.get("PROMETHEUS_URL"):
+        out.append("\nTRAFFIC, WI-FI, PORTS, SERVERS (Prometheus, last 24 h)")
+        base = os.environ["PROMETHEUS_URL"]
+        try:
+            out += prometheus_section(lambda qq: prom_query(base, qq), www, problems)
+        except (OSError, ValueError, KeyError) as e:
+            out.append(f"  unavailable: {e}")
+            problems.append("Prometheus statistics unavailable")
 
     day = time.strftime("%Y-%m-%d", time.localtime(now_ms / 1000))
     head = ("Problems: " + "; ".join(problems)) if problems else "Everything OK."
