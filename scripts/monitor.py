@@ -29,6 +29,11 @@ Configuration (environment or the skill's .env):
   MONITOR_ADMIN_IPS                  comma-separated IPs whose admin logins are expected
   MONITOR_IGNORE_DEVICES             comma-separated device MACs to skip (e.g. retired)
   MONITOR_STATE                      state file (default ~/.local/state/udm-monitor.json)
+  PIHOLE_FTL_DB                      optional: add a Pi-hole section to --report, read from
+                                     this pihole-FTL.db (e.g. /etc/pihole/pihole-FTL.db)
+  PIHOLE_GRAVITY_DB                  gravity.db (default: next to PIHOLE_FTL_DB)
+  PIHOLE_THREAT_LISTS                blocklist URL substrings whose hits are reported as
+                                     problems (default: hole.cert.pl)
 
 Usage:
   monitor.py            run all checks once
@@ -45,12 +50,14 @@ import json
 import os
 import shlex
 import smtplib
+import sqlite3
 import ssl
 import subprocess
 import sys
 import time
 import urllib.error
 import urllib.request
+from contextlib import closing
 from email.message import EmailMessage
 from pathlib import Path
 from typing import Any
@@ -265,6 +272,104 @@ def _dur(seconds: Any) -> str:
     return f"{d}d {s // 3600}h" if d else f"{s // 3600}h {s % 3600 // 60}m"
 
 
+# Pi-hole v6 FTL query status codes
+PH_BLOCKED = (1, 4, 5, 6, 7, 8, 9, 10, 11, 15, 16, 18)
+PH_GRAVITY = (1, 9)             # matched a downloaded blocklist (9: via CNAME)
+PH_UPSTREAM = (6, 7, 8, 18)     # blocked by the upstream resolver (e.g. Cloudflare 1.1.1.3)
+PH_LOCAL = ("127.0.0.1", "::1")
+
+
+def _sqlite_ro(path: str) -> sqlite3.Connection:
+    if not Path(path).is_file():
+        raise OSError(f"{path} not found")
+    return sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=10)
+
+
+def pihole_section(c: UDMClient, now_s: float, problems: list[str]) -> list[str]:
+    """Report lines from the Pi-hole query database (read-only).
+
+    PIHOLE_FTL_DB          pihole-FTL.db (the user needs read access, e.g. group pihole)
+    PIHOLE_GRAVITY_DB      gravity.db (default: next to PIHOLE_FTL_DB)
+    PIHOLE_THREAT_LISTS    comma-separated substrings of blocklist URLs whose hits count
+                           as security problems (default: hole.cert.pl)
+    """
+    ftl_path = os.environ["PIHOLE_FTL_DB"]
+    grav_path = os.environ.get("PIHOLE_GRAVITY_DB") or str(Path(ftl_path).with_name("gravity.db"))
+    threat_marks = [s for s in os.environ.get("PIHOLE_THREAT_LISTS", "hole.cert.pl").split(",")
+                    if s.strip()]
+    since = now_s - 86400
+
+    names: dict[str, str] = {}  # IP -> UniFi client name
+    for u in c.get(c.legacy("stat/alluser")):
+        if u.get("last_ip") and (u.get("name") or u.get("hostname")):
+            names.setdefault(u["last_ip"], u.get("name") or u["hostname"])
+    for s in c.get(c.legacy("stat/sta")):  # current leases win over history
+        if s.get("ip") and (s.get("name") or s.get("hostname")):
+            names[s["ip"]] = s.get("name") or s["hostname"]
+
+    def who(ip: str) -> str:
+        return f"{names[ip]} ({ip})" if ip in names else ip
+
+    ph = ",".join("?" * len(PH_BLOCKED))
+    local = ",".join("?" * len(PH_LOCAL))
+    with closing(_sqlite_ro(ftl_path)) as db:
+        total, blocked = db.execute(
+            f"SELECT count(*), sum(status IN ({ph})) FROM queries "
+            f"WHERE timestamp >= ? AND client NOT IN ({local})",
+            (*PH_BLOCKED, since, *PH_LOCAL)).fetchone()
+        rows = db.execute(
+            f"SELECT client, status, CASE WHEN status = 9 AND additional_info IS NOT NULL "
+            f"THEN additional_info ELSE domain END, count(*), max(timestamp) FROM queries "
+            f"WHERE timestamp >= ? AND status IN ({ph}) AND client NOT IN ({local}) "
+            f"GROUP BY 1, 2, 3",
+            (since, *PH_BLOCKED, *PH_LOCAL)).fetchall()
+
+    threats: list[tuple[str, str, int, float]] = []
+    gravity_domains = {r[2] for r in rows if r[1] in PH_GRAVITY}
+    if threat_marks and gravity_domains:
+        with closing(_sqlite_ro(grav_path)) as g:
+            ids = [i for i, url in g.execute("SELECT id, address FROM adlist")
+                   if any(m.strip() in url for m in threat_marks)]
+            if ids:
+                q = (f"SELECT 1 FROM gravity WHERE domain = ? AND adlist_id IN "
+                     f"({','.join('?' * len(ids))}) LIMIT 1")
+                bad = {d for d in gravity_domains if g.execute(q, (d, *ids)).fetchone()}
+                threats = [(r[0], r[2], r[3], r[4]) for r in rows
+                           if r[1] in PH_GRAVITY and r[2] in bad]
+
+    total, blocked = total or 0, blocked or 0
+    out = [f"  queries: {total}, blocked: {blocked}"
+           + (f" ({100 * blocked / total:.1f}%)" if total else "")
+           + "  (without the Pi-hole host itself)"]
+
+    label = ", ".join(m.strip() for m in threat_marks) or "threat lists"
+    if threats:
+        out.append(f"  THREAT LIST HITS ({label}) - phishing/scam domains, check these devices:")
+        for ip, dom, n, last in sorted(threats, key=lambda t: -t[3]):
+            out.append(f"    {who(ip)} -> {dom}  {n}x, last "
+                       f"{time.strftime('%H:%M', time.localtime(last))}")
+        problems.append(f"{len(threats)} threat-list DNS hit(s)")
+    else:
+        out.append(f"  threat lists ({label}): no hits")
+
+    upstream = sorted((r for r in rows if r[1] in PH_UPSTREAM), key=lambda r: -r[3])
+    if upstream:
+        out.append(f"  blocked by the upstream DNS filter: {sum(r[3] for r in upstream)}")
+        out += [f"    {who(r[0])} -> {r[2]}  {r[3]}x" for r in upstream[:5]]
+
+    per_domain: dict[str, int] = {}
+    per_client: dict[str, int] = {}
+    for ip, _st, dom, n, _last in rows:
+        per_domain[dom] = per_domain.get(dom, 0) + n
+        per_client[ip] = per_client.get(ip, 0) + n
+    if per_domain:
+        out.append("  most blocked domains:")
+        out += [f"    {d}  {n}" for d, n in sorted(per_domain.items(), key=lambda x: -x[1])[:5]]
+        out.append("  devices with most blocked queries:")
+        out += [f"    {who(ip)}  {n}" for ip, n in sorted(per_client.items(), key=lambda x: -x[1])[:5]]
+    return out
+
+
 def build_report(c: UDMClient, now_ms: int) -> tuple[str, str, int]:
     """Return (subject, body, number of problems) for the daily status email."""
     problems: list[str] = []
@@ -364,6 +469,14 @@ def build_report(c: UDMClient, now_ms: int) -> tuple[str, str, int]:
     threats = sum(v for k, v in counts.items() if k.startswith("THREAT_"))
     out.append(f"  events: {sum(counts.values())}, IPS threats blocked: {threats}, "
                f"firewall blocks logged: {blocked}")
+
+    if os.environ.get("PIHOLE_FTL_DB"):
+        out.append("\nPI-HOLE (last 24 h)")
+        try:
+            out += pihole_section(c, now_ms / 1000, problems)
+        except (OSError, sqlite3.Error) as e:
+            out.append(f"  unavailable: {e}")
+            problems.append("Pi-hole statistics unavailable")
 
     day = time.strftime("%Y-%m-%d", time.localtime(now_ms / 1000))
     head = ("Problems: " + "; ".join(problems)) if problems else "Everything OK."
