@@ -117,6 +117,8 @@ once when it clears:
 - gateway CPU temperature outside `MONITOR_TEMP_MIN`..`MONITOR_TEMP_MAX`
 - new IPS threats and honeypot hits, admin logins from IPs not in `MONITOR_ADMIN_IPS`
 - clients that were never seen on the network before
+- the controller itself unreachable for 5 minutes (and back); a burst of more than 8 alerts
+  arrives as one summary push, and a missing daily report is announced instead of skipped
 
 The first run only saves a baseline. Delivery: push through [ntfy](https://ntfy.sh)
 (`NTFY_URL`, install the ntfy app and subscribe to the same topic) and/or email through a local MTA (`SENDMAIL_CMD="msmtp -t"`) or SMTP
@@ -140,14 +142,18 @@ systemctl --user daemon-reload && systemctl --user enable --now udm-monitor.time
 sudo loginctl enable-linger "$USER"     # keep user timers running without a login
 ```
 
-Or with cron (no sudo needed). Debian/Ubuntu cron uses the system time zone, so to send
-the report at 08:00 local time on a UTC host, run it at both candidate hours and let the
-job check the local hour:
+Or with cron (no sudo needed). Debian/Ubuntu cron uses the **system** time zone
+(`timedatectl`). If it is already your local zone, schedule the report directly:
 
 ```cron
-* * * * * flock -n /tmp/udm-monitor.lock python3 $HOME/unifi-claude-skill/scripts/monitor.py >> $HOME/.local/state/udm-monitor.log 2>&1
-0 6,7 * * * [ "$(TZ=Europe/Warsaw date +\%H)" = 08 ] && TZ=Europe/Warsaw flock -w 120 /tmp/udm-monitor.lock python3 $HOME/unifi-claude-skill/scripts/monitor.py --report >> $HOME/.local/state/udm-monitor.log 2>&1
+* * * * * flock -n $HOME/.local/state/udm-monitor.lock python3 $HOME/unifi-claude-skill/scripts/monitor.py >> $HOME/.local/state/udm-monitor.log 2>&1
+0 8 * * * flock -w 300 $HOME/.local/state/udm-monitor.lock python3 $HOME/unifi-claude-skill/scripts/monitor.py --report >> $HOME/.local/state/udm-monitor.log 2>&1
 ```
+
+On a UTC host, either set the system zone (`sudo timedatectl set-timezone Europe/Warsaw`) or
+add `CRON_TZ=Europe/Warsaw` above the lines (supported by cronie, not by Debian's cron). Do
+not use an "is it 08 now?" check against a local-time host: it never matches and the report
+is silently never sent.
 
 ## Layout
 

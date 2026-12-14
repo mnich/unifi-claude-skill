@@ -27,6 +27,7 @@ Configuration (environment or the skill's .env):
   MAIL_FROM, MAIL_TO
   MONITOR_TEMP_MIN (5), MONITOR_TEMP_MAX (75)
   MONITOR_ADMIN_IPS                  comma-separated IPs whose admin logins are expected
+  MONITOR_SELF_IPS                   extra IPs of this host (its own logins); auto-detected
   MONITOR_IGNORE_DEVICES             comma-separated device MACs to skip (e.g. retired)
   MONITOR_STATE                      state file (default ~/.local/state/udm-monitor.json)
   PIHOLE_FTL_DB                      optional: add a Pi-hole section to --report, read from
@@ -53,11 +54,14 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import functools
 import html
+import http.client
 import json
 import os
 import shlex
 import smtplib
+import socket
 import sqlite3
 import ssl
 import subprocess
@@ -79,11 +83,38 @@ from udmlib.client import APIError, UDMClient  # noqa: E402
 from udmlib.config import ConfigError, Settings, get_api_key, load_dotenv  # noqa: E402
 
 PRIORITY = {"low": "2", "default": "3", "high": "4", "urgent": "5"}
+NTFY_MAX_PUSHES = 8  # more alerts in one run are pushed as a single summary
 EVENT_PAGES = 5  # 100 events per page; enough for a few minutes between runs
 
 
 def _csv(name: str) -> set[str]:
     return {v.strip().lower() for v in os.environ.get(name, "").split(",") if v.strip()}
+
+
+@functools.lru_cache(maxsize=4)
+def _self_ips(host: str) -> frozenset[str]:
+    """Addresses this machine uses towards the controller (its own logins come from these)."""
+    ips = set(_csv("MONITOR_SELF_IPS"))
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect((host.split(":")[0], 443))  # no packet is sent for UDP connect
+            ips.add(s.getsockname()[0])
+    except OSError:
+        pass
+    return frozenset(ips)
+
+
+def _header(text: str) -> str:
+    """One-line value for an email header (controller text may contain newlines)."""
+    return " ".join(str(text).split())[:200]
+
+
+def _num(v: Any, default: Any = 0.0) -> Any:
+    """float(v), or default for None / non-numeric values from the controller."""
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return default
 
 
 def _param(event: dict, key: str) -> Any:
@@ -161,6 +192,7 @@ class Monitor:
         since = self.state.get("last_event_ts", self.now_ms)
         admin_ips = _csv("MONITOR_ADMIN_IPS")
         newest = since
+        complete = False
         for page in range(EVENT_PAGES):
             resp = self.c.post(self.c.v2("system-log/all"),
                                {"pageNumber": page, "pageSize": 100},
@@ -173,9 +205,15 @@ class Monitor:
                 newest = max(newest, ts)
                 self._event(e, admin_ips)
             if not batch or batch[-1].get("timestamp", 0) <= since:
+                complete = True
                 break
             if page + 1 >= resp.get("total_page_count", 0):
+                complete = True
                 break
+        if not complete:  # backlog larger than we read: say so instead of silently skipping
+            self.alert("default", "Monitor skipped part of the event log",
+                       f"more than {EVENT_PAGES * 100} events since the last run "
+                       f"(controller outage?); check the UniFi event log for older ones")
         self.state["last_event_ts"] = newest
 
     def _event(self, e: dict, admin_ips: set[str]) -> None:
@@ -187,8 +225,9 @@ class Monitor:
                        f"{when} {src} -> {dst} (severity {e.get('severity')})")
         elif key == "ADMIN_ACCESS":
             ip = str(_param(e, "IP") or "")
-            if _param(e, "ADMIN") == os.environ.get("UNIFI_USERNAME"):
-                return  # the monitor's own session logins
+            if (_param(e, "ADMIN") == os.environ.get("UNIFI_USERNAME")
+                    and (ip.lower() in admin_ips or ip.lower() in _self_ips(self.c.host))):
+                return  # the monitor's own session logins (same account AND our own address)
             if admin_ips and ip.lower() not in admin_ips:
                 self.alert("urgent", "Admin login from unexpected IP",
                            f"{when} {_param(e, 'ADMIN')} from {ip} ({_param(e, 'PLATFORM')})")
@@ -508,7 +547,8 @@ def prometheus_section(q: Query, www: dict, problems: list[str],
     util: dict[tuple, list] = {}
     for fn, idx in (("avg", 0), ("max", 1)):
         for m, v in q(f"{fn}_over_time(unpoller_device_radio_channel_utilization_total_ratio[{w}])"):
-            util.setdefault((m.get("name"), m.get("band") or m.get("radio")), [0.0, 0.0])[idx] = v
+            util.setdefault((m.get("name") or "?", m.get("band") or m.get("radio") or "?"),
+                             [0.0, 0.0])[idx] = v
     if util:
         out.append("  Wi-Fi channel use (avg / max): " + ", ".join(
             f"{ap} {band} GHz {a:.0%} / {mx:.0%}" for (ap, band), (a, mx) in sorted(util.items())))
@@ -537,7 +577,7 @@ def prometheus_section(q: Query, www: dict, problems: list[str],
     for kind, idx in (("errors", 0), ("dropped", 1)):
         for d in ("receive", "transmit"):
             for m, v in q(f"increase(unpoller_device_port_{d}_{kind}_total[{w}])"):
-                key = (m.get("name"), int(m.get("port_num") or 0), m.get("port_name"))
+                key = (m.get("name") or "?", int(_num(m.get("port_num"))), m.get("port_name") or "")
                 ports.setdefault(key, [0.0, 0.0])[idx] += v
     bad = [(k, e, dr) for k, (e, dr) in sorted(ports.items()) if e >= 1 or dr >= 1000]
     if bad:
@@ -576,13 +616,13 @@ def prometheus_section(q: Query, www: dict, problems: list[str],
         out.append(f"  server {host}: up {_dur(s.get('uptime'))}, CPU avg "
                    f"{s.get('cpu', 0):.0f}% / max {s.get('cpu_max', 0):.0f}%, RAM "
                    f"{s.get('mem', 0):.0f}% (max {s.get('mem_max', 0):.0f}%)")
-        dl = [(m.get("mountpoint"), v) for m, v in disks if m.get("instance") == inst]
+        dl = [(m.get("mountpoint") or "?", v) for m, v in disks if m.get("instance") == inst]
         if dl:
             out.append("    disk used: " + ", ".join(
                 f"{mp} {v:.0f}%" + (" <-- almost full" if v > PROM_DISK_MAX else "")
                 for mp, v in sorted(dl)))
             problems += [f"{host} disk {mp} {v:.0f}% full" for mp, v in dl if v > PROM_DISK_MAX]
-        tl = [(m.get("chip_name"), v) for m, v in temps if m.get("instance") == inst]
+        tl = [(m.get("chip_name") or "?", v) for m, v in temps if m.get("instance") == inst]
         if tl:
             out.append("    highest temperature: " + ", ".join(
                 f"{c} {v:.0f} °C" + (" <-- hot" if v > PROM_TEMP_MAX else "")
@@ -613,10 +653,11 @@ def backup_line(path: str, now_s: float, problems: list[str]) -> str:
     try:
         st = json.loads(Path(path).expanduser().read_text())
         age_h = (now_s - float(st["time"])) / 3600
-    except (OSError, ValueError, KeyError, TypeError) as e:
+        sizes = ", ".join(f"{k} {float(v) / 1024:.0f} KB"
+                          for k, v in sorted((st.get("sizes") or {}).items()))
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
         problems.append("backup status unknown")
         return f"backup: status unknown ({e})  <-- check"
-    sizes = ", ".join(f"{k} {v / 1024:.0f} KB" for k, v in sorted((st.get("sizes") or {}).items()))
     if not st.get("ok"):
         problems.append(f"backup failed: {st.get('error') or '?'}")
         return f"backup: FAILED {age_h:.0f} h ago: {st.get('error') or '?'}  <-- check"
@@ -647,9 +688,9 @@ def build_report(c: UDMClient, now_ms: int) -> tuple[str, str, int]:
         glance.append("internet: DOWN  <-- check")
     else:
         glance.append(f"internet: OK, {www.get('latency', '?')} ms"
-                      + (f", speed test {float(www['xput_down']):.0f} / "
-                         f"{float(www.get('xput_up') or 0):.0f} Mbps"
-                         if www.get("xput_down") else ""))
+                      + (f", speed test {_num(www['xput_down']):.0f} / "
+                         f"{_num(www.get('xput_up')):.0f} Mbps"
+                         if _num(www.get("xput_down")) else ""))
 
     ignore = _csv("MONITOR_IGNORE_DEVICES")
     tmin = float(os.environ.get("MONITOR_TEMP_MIN", "5"))
@@ -676,7 +717,9 @@ def build_report(c: UDMClient, now_ms: int) -> tuple[str, str, int]:
             line += " (update available)"
         out.append(line)
         for t in d.get("temperatures") or []:
-            v = float(t.get("value") or 0)
+            if _num(t.get("value"), None) is None:
+                continue  # sensor without a reading: the minute check skips it too
+            v = _num(t.get("value"))
             flag = "  <-- out of range" if not tmin <= v <= tmax else ""
             out.append(f"      {t.get('name')}: {v:.1f} °C{flag}")
             if flag:
@@ -729,8 +772,11 @@ def build_report(c: UDMClient, now_ms: int) -> tuple[str, str, int]:
             if key.startswith("THREAT_") or "HONEYPOT" in key:
                 notable.append((ts, f"  {when} IPS {e.get('severity')}: "
                                     f"{_param(e, 'SRC_IP')} -> {_param(e, 'DST_IP')}"))
-            elif key == "ADMIN_ACCESS" and _param(e, "ADMIN") != os.environ.get("UNIFI_USERNAME"):
+            elif key == "ADMIN_ACCESS":
                 ip = str(_param(e, "IP") or "")
+                if (_param(e, "ADMIN") == os.environ.get("UNIFI_USERNAME")
+                        and ip.lower() in _self_ips(c.host)):
+                    continue  # the monitor's own logins
                 if admin_ips and ip.lower() in admin_ips:
                     known_logins += 1
                     continue
@@ -767,7 +813,7 @@ def build_report(c: UDMClient, now_ms: int) -> tuple[str, str, int]:
         base = os.environ["PROMETHEUS_URL"]
         try:
             out += prometheus_section(lambda qq: prom_query(base, qq), www, problems, glance)
-        except (OSError, ValueError, KeyError) as e:
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
             out.append(f"  unavailable: {e}")
             problems.append("Prometheus statistics unavailable")
 
@@ -892,9 +938,16 @@ def send(alerts: list[tuple[str, str, str]], dry_run: bool, push: bool = True,
         raise ConfigError("Set NTFY_URL and/or SENDMAIL_CMD / SMTP_HOST + MAIL_TO")
     if (smtp or sendmail) and not os.environ.get("MAIL_TO"):
         raise ConfigError("Email delivery is configured but MAIL_TO is missing")
+    push_errors: list[str] = []
     if ntfy:
         server, _, topic = ntfy.rstrip("/").rpartition("/")
-        for p, t, b in alerts:
+        pushes = alerts
+        if len(alerts) > NTFY_MAX_PUSHES:  # one summary instead of a burst (ntfy rate limit)
+            top = max(alerts, key=lambda a: int(PRIORITY.get(a[0], "3")))[0]
+            pushes = [(top, f"UniFi: {len(alerts)} alerts",
+                       "\n".join(t for _, t, _ in alerts[:15])
+                       + ("\n…" if len(alerts) > 15 else ""))]
+        for p, t, b in pushes:
             # JSON publishing keeps non-ASCII titles intact (HTTP headers would not)
             payload = {"topic": topic, "title": t, "message": b or t,
                        "priority": int(PRIORITY.get(p, "3")),
@@ -904,11 +957,19 @@ def send(alerts: list[tuple[str, str, str]], dry_run: bool, push: bool = True,
                                          headers={"Content-Type": "application/json"})
             if os.environ.get("NTFY_TOKEN"):
                 req.add_header("Authorization", f"Bearer {os.environ['NTFY_TOKEN']}")
-            urllib.request.urlopen(req, timeout=15).read()
+            try:
+                urllib.request.urlopen(req, timeout=15).read()
+            except (OSError, http.client.HTTPException) as e:
+                # keep going: email still goes out and the run's state is still saved,
+                # otherwise the same alerts would be re-sent every minute
+                push_errors.append(f"{e.__class__.__name__}: {e}")
+        if push_errors:
+            print(f"ntfy delivery failed ({len(push_errors)}x): {push_errors[0]}",
+                  file=sys.stderr)
     if smtp or sendmail:
         msg = EmailMessage()
-        msg["Subject"] = subject or (alerts[0][1] if len(alerts) == 1
-                                     else f"UniFi: {len(alerts)} alerts")
+        msg["Subject"] = _header(subject or (alerts[0][1] if len(alerts) == 1
+                                             else f"UniFi: {len(alerts)} alerts"))
         msg["From"] = os.environ.get("MAIL_FROM") or os.environ.get("SMTP_USER", "")
         msg["To"] = os.environ["MAIL_TO"]
         msg.set_content("\n\n".join(f"[{p}] {t}\n{b}".rstrip() for p, t, b in alerts))
@@ -922,6 +983,53 @@ def send(alerts: list[tuple[str, str, str]], dry_run: bool, push: bool = True,
             if os.environ.get("SMTP_USER"):
                 s.login(os.environ["SMTP_USER"], os.environ.get("SMTP_PASSWORD", ""))
             s.send_message(msg)
+
+
+
+CONTROLLER_DOWN_AFTER = 5  # consecutive failed runs (minutes) before alerting
+
+
+def controller_down(state: dict, error: str) -> list[tuple[str, str, str]]:
+    """Count failed runs; alert once when the controller has been unreachable a while."""
+    n = state.get("controller_fail", 0) + 1
+    state["controller_fail"] = n
+    if n == CONTROLLER_DOWN_AFTER:
+        return [("urgent", "UniFi controller unreachable",
+                 f"the monitor could not reach it for {n} minutes: {error[:300]}")]
+    return []
+
+
+def controller_up(state: dict) -> list[tuple[str, str, str]]:
+    n = state.pop("controller_fail", 0)
+    if n >= CONTROLLER_DOWN_AFTER:
+        return [("default", "UniFi controller reachable again", f"after about {n} minutes")]
+    return []
+
+
+def load_state(path: Path) -> dict:
+    if not path.is_file():
+        return {}
+    try:
+        state = json.loads(path.read_text())
+        if isinstance(state, dict):
+            return state
+    except (OSError, ValueError):
+        pass
+    # keep the broken file for inspection and start over instead of crashing every minute
+    path.replace(path.with_suffix(f".corrupt-{int(time.time())}"))
+    print(f"state file {path} was unreadable; starting with a fresh baseline", file=sys.stderr)
+    return {}
+
+
+def save_state(path: Path, state: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(f".tmp{os.getpid()}")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)  # holds the session cookie
+    with os.fdopen(fd, "w") as f:
+        f.write(json.dumps(state))
+        f.flush()
+        os.fsync(f.fileno())
+    tmp.replace(path)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -938,15 +1046,24 @@ def main(argv: list[str] | None = None) -> int:
         settings = Settings.from_env()
         state_path = Path(os.environ.get(
             "MONITOR_STATE", Path.home() / ".local/state/udm-monitor.json")).expanduser()
-        state = json.loads(state_path.read_text()) if state_path.is_file() else {}
-        first_run = not state.get("known_clients")
+        state = load_state(state_path)
+        first_run = "known_clients" not in state
         try:
             client = make_client(settings, state)
+            if args.report:
+                subj, body, n = build_report(client, int(time.time() * 1000))
         except APIError as e:
             print(f"controller error: {e}", file=sys.stderr)
+            if args.report:  # say that the report is missing instead of staying silent
+                send([("high", "UniFi daily report unavailable",
+                       f"The controller did not answer: {str(e)[:300]}")], args.dry_run)
+                return 1
+            alerts = controller_down(state, str(e))
+            send(alerts, args.dry_run)
+            if not args.dry_run:
+                save_state(state_path, state)
             return 1
         if args.report:
-            subj, body, n = build_report(client, int(time.time() * 1000))
             if args.dry_run:
                 print(subj + "\n\n" + body)
             else:
@@ -957,18 +1074,14 @@ def main(argv: list[str] | None = None) -> int:
                      email=False)
         else:
             mon = Monitor(client, state, int(time.time() * 1000))
+            mon.alerts += controller_up(state)
             mon.run()
             if first_run:  # baseline only: do not report everything that already exists
                 mon.alerts = [("low", "UniFi monitor started",
                                "Baseline saved; you will be notified about changes.")]
             send(mon.alerts, args.dry_run)
         if not args.dry_run:  # a dry run must not consume events or change flags
-            state_path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = state_path.with_suffix(".tmp")
-            tmp.touch(mode=0o600)
-            tmp.chmod(0o600)  # holds the session cookie
-            tmp.write_text(json.dumps(state))
-            tmp.replace(state_path)
+            save_state(state_path, state)
         return 0
     except ConfigError as e:
         print(f"config error: {e}", file=sys.stderr)

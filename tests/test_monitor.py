@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 import unittest
@@ -197,6 +198,84 @@ class MonitorTests(unittest.TestCase):
             self.assertIn("status unknown", monitor.backup_line(f"{tmp}/none", 0, problems))
         self.assertEqual(problems, ["last backup 30 h ago", "backup failed: rsync",
                                     "backup status unknown"])
+
+class RobustnessTests(unittest.TestCase):
+    def test_controller_outage_alerts_once_and_recovers(self):
+        state: dict = {}
+        sent = [monitor.controller_down(state, "unreachable")
+                for _ in range(monitor.CONTROLLER_DOWN_AFTER + 3)]
+        self.assertEqual(sum(len(a) for a in sent), 1)
+        self.assertEqual(sent[monitor.CONTROLLER_DOWN_AFTER - 1][0][1],
+                         "UniFi controller unreachable")
+        up = monitor.controller_up(state)
+        self.assertEqual([a[1] for a in up], ["UniFi controller reachable again"])
+        self.assertEqual(monitor.controller_up(state), [])
+        # a short blip does not alert in either direction
+        monitor.controller_down(state, "x")
+        self.assertEqual(monitor.controller_up(state), [])
+
+    def test_corrupt_state_is_set_aside(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "st.json"
+            p.write_text('{"known_clients": [')  # truncated by a power cut
+            with mock.patch("sys.stderr"):
+                self.assertEqual(monitor.load_state(p), {})
+            self.assertFalse(p.exists())
+            monitor.save_state(p, {"a": 1})
+            self.assertEqual(monitor.load_state(p), {"a": 1})
+            self.assertEqual(oct(p.stat().st_mode & 0o777), "0o600")
+
+    def test_ntfy_failure_is_not_fatal_and_bursts_are_batched(self):
+        calls = []
+
+        def fake_urlopen(req, timeout):
+            calls.append(json.loads(req.data))
+            raise monitor.urllib.error.URLError("rate limited")
+
+        alerts = [("high", f"IPS {i}", "x") for i in range(30)]
+        env = {"NTFY_URL": "https://ntfy.example/topic"}
+        with mock.patch.dict(os.environ, env, clear=False), \
+                mock.patch.object(monitor.urllib.request, "urlopen", fake_urlopen), \
+                mock.patch("sys.stderr"):
+            os.environ.pop("SMTP_HOST", None)
+            os.environ.pop("SENDMAIL_CMD", None)
+            monitor.send(alerts, dry_run=False)  # must not raise
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["title"], "UniFi: 30 alerts")
+
+    def test_monitor_user_login_from_foreign_ip_is_reported(self):
+        events = [{"timestamp": 1_500, "key": "ADMIN_ACCESS",
+                   "parameters": {"IP": "203.0.113.9", "ADMIN": "monitor"}}]
+        state = {"last_event_ts": 1_000, "known_clients": ["aa:aa:aa:aa:aa:01"]}
+        env = {"MONITOR_ADMIN_IPS": "10.0.0.2", "UNIFI_USERNAME": "monitor",
+               "MONITOR_SELF_IPS": "10.0.0.7"}
+        monitor._self_ips.cache_clear()
+        with mock.patch.dict(os.environ, env), \
+                mock.patch.object(monitor.socket, "socket", side_effect=OSError):
+            mon = monitor.Monitor(make_client(controller(events=events)), state, now_ms=2_000)
+            mon.run()
+            self.assertIn("Admin login from unexpected IP", [a[1] for a in mon.alerts])
+            events[0]["parameters"]["IP"] = "10.0.0.7"  # its own address: quiet
+            state["last_event_ts"] = 1_000
+            mon = monitor.Monitor(make_client(controller(events=events)), state, now_ms=2_000)
+            mon.run()
+            self.assertEqual(mon.alerts, [])
+        monitor._self_ips.cache_clear()
+
+    def test_event_backlog_overflow_is_reported(self):
+        events = [{"timestamp": 5_000 - i, "key": "TRAFFIC_BLOCKED"} for i in range(100)]
+        fc = controller()
+        fc.on("POST", "system-log/all", {"data": events, "total_page_count": 99},
+              envelope=False)
+        state = {"last_event_ts": 1_000, "known_clients": ["aa:aa:aa:aa:aa:01"]}
+        mon = monitor.Monitor(make_client(fc), state, now_ms=6_000)
+        mon.run()
+        self.assertIn("Monitor skipped part of the event log", [a[1] for a in mon.alerts])
+
+    def test_email_subject_is_single_line(self):
+        self.assertEqual(monitor._header("IPS:\r\nBcc: x@y"), "IPS: Bcc: x@y")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import re
 import ssl
@@ -40,6 +41,9 @@ def _urllib_transport(method: str, url: str, headers: dict, data: bytes | None,
         raise APIError(f"Cannot reach {url}: {e.reason}") from e
     except TimeoutError as e:
         raise APIError(f"Timed out after {timeout:g}s waiting for {url}") from e
+    except (OSError, http.client.HTTPException) as e:
+        # connection reset / remote closed / truncated body while reading the response
+        raise APIError(f"Connection to {url} failed: {e.__class__.__name__}: {e}") from e
 
 
 class UDMClient:
